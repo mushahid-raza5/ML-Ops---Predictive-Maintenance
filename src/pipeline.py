@@ -87,7 +87,7 @@ with mlflow.start_run(run_name="FLAML model selection") as run:
 print(leaderboard); print(f"Selected {winner} | run {run_id} | threshold {threshold:.3f}")
 
 # %% 3. Deploy: FastAPI service (src/serve.py) on a free local port
-import shutil, socket, subprocess, sys, time
+import atexit, shutil, socket, subprocess, sys, time
 shutil.copy("src/serve.py" if Path("src/serve.py").exists() else "serve.py", ROOT / "serve.py")
 if "server" in globals() and server.poll() is None:
     server.terminate(); server.wait(timeout=15)
@@ -97,6 +97,17 @@ API = f"http://127.0.0.1:{port}"
 with (ROOT / "server.log").open("w") as log:
     server = subprocess.Popen([sys.executable, "-m", "uvicorn", "serve:app", "--host", "127.0.0.1", "--port", str(port)],
                               cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+
+def stop_server(proc=server):
+    """Shut the API down when Python exits, so no orphan uvicorn keeps the port and files locked."""
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+atexit.register(stop_server)
 for _ in range(80):
     if server.poll() is not None:
         raise RuntimeError((ROOT / "server.log").read_text())
@@ -124,19 +135,37 @@ def infer(frame):
 def monitoring_frame(frame, preds):
     return frame[FEATURES].reset_index(drop=True).assign(failure_score=preds["scores"], predicted_failure=preds["predictions"])
 
+def drifted_columns(report):
+    """Columns whose per-column Evidently drift test failed.
+
+    Alert rule: raise an alert if ANY monitored column drifts. Evidently's dataset-level verdict
+    needs >= 50% of columns to drift, which misses a fault in one sensor (e.g. 2 of 8 columns).
+    Evidently chooses the test and threshold per column (K-S / Wasserstein / Jensen-Shannon).
+    """
+    return [t["metric_config"]["params"]["column"] for t in report.dict()["tests"]
+            if t["metric_config"]["params"]["type"].endswith("ValueDrift") and t["status"] == "FAIL"]
+
 def evaluate_batch(name, frame, labels, reference):
     preds = infer(frame); scores, dec = preds["scores"], preds["predictions"]
     tn, fp, fn, tp = confusion_matrix(labels, dec, labels=[0, 1]).ravel()
+    report = Report([DataDriftPreset()], include_tests=True).run(
+        current_data=monitoring_frame(frame, preds), reference_data=reference)
+    drifted = drifted_columns(report)
     metrics = {"average_precision": average_precision_score(labels, scores),
                "precision": precision_score(labels, dec, zero_division=0),
                "recall": recall_score(labels, dec, zero_division=0),
                "predicted_failure_rate": float(np.mean(dec)),
-               "true_positives": int(tp), "false_positives": int(fp), "false_negatives": int(fn), "true_negatives": int(tn)}
-    report = Report([DataDriftPreset()]).run(current_data=monitoring_frame(frame, preds), reference_data=reference)
+               "true_positives": int(tp), "false_positives": int(fp), "false_negatives": int(fn), "true_negatives": int(tn),
+               "drifted_columns": len(drifted), "drift_alert": int(bool(drifted))}
     path = ROOT / f"{name}_monitoring.html"; report.save_html(str(path))
     with mlflow.start_run(run_id=run_id):
         mlflow.log_metrics({f"{name}_{k}": v for k, v in metrics.items()})
+        mlflow.set_tag(f"{name}_drifted_columns", ", ".join(drifted) or "none")
         mlflow.log_artifact(str(path), artifact_path="monitoring")
+    if drifted:
+        print(f"ALERT [{name}]: drift detected in {len(drifted)} column(s): {', '.join(drifted)}")
+    else:
+        print(f"OK [{name}]: no column drift detected")
     return metrics, report
 
 reference_rows = train.sample(n=len(test), random_state=SEED)
@@ -153,3 +182,4 @@ comparison = pd.DataFrame([clean_metrics, changed_metrics], index=["Clean test",
 comparison.to_csv(ROOT / "demo_metrics.csv"); print(comparison.round(4))
 # In Colab: display(clean_report); display(changed_report). Locally open ai4i_artifacts/*_monitoring.html
 # Browse MLflow runs: mlflow ui --backend-store-uri ai4i_artifacts/mlruns
+# The API server is stopped automatically when this script (or the notebook kernel) exits.
