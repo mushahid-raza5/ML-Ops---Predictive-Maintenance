@@ -1,0 +1,10 @@
+flaml[automl]==2.3.6
+mlflow-skinny==2.22.5
+evidently==0.7.17
+fastapi>=0.115,<1
+uvicorn>=0.30
+requests
+pandas>=2.2,<3
+scikit-learn
+matplotlib
+joblib

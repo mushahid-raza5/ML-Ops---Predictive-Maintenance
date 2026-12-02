@@ -1,0 +1,3 @@
+,average_precision,precision,recall,predicted_failure_rate,true_positives,false_positives,false_negatives,true_negatives
+Clean test,0.7826225480353657,0.8837209302325582,0.5588235294117647,0.0215,38,5,30,1927
+Changed test,0.526530499473087,0.9166666666666666,0.3235294117647059,0.012,22,2,46,1930
