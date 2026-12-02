@@ -11,8 +11,8 @@ Dataset: UCI AI4I 2020 (10,000 machine runs, 3.39% failures). Predict `machine_f
 | Split 60/20/20 stratified (seed 42) | scikit-learn |
 | Metric: average precision (PR-AUC); alert threshold = best recall at precision >= 0.80 on validation | scikit-learn |
 | AutoML over LightGBM / XGBoost / Random Forest | FLAML |
-| Experiment tracking, model artifact | MLflow |
-| Deployment (`/health`, `/predict`) | FastAPI + uvicorn |
+| Experiment tracking + Model Registry (semantic versions, `@champion` alias) | MLflow (SQLite backend) |
+| Deployment (`/health`, `/predict`), loads `models:/ai4i-failure-classifier@champion` | FastAPI + uvicorn |
 | Monitoring (data drift on inputs and scores) + drift alert | Evidently |
 
 ## Run
@@ -21,10 +21,21 @@ Open `ai4i_final_project.ipynb` in Colab (CPU), or locally with Python 3.13:
 pip install -r requirements.txt
 python src/pipeline.py      # trains, serves, evaluates clean + changed test (~3 min on CPU)
 python src/eda.py           # EDA figures in assets/
-mlflow ui --backend-store-uri ai4i_artifacts/mlruns   # browse runs at http://127.0.0.1:5000
+mlflow ui --backend-store-uri sqlite:///ai4i_artifacts/mlflow.db   # runs + registry at http://127.0.0.1:5000
 ```
-Pre-generated reports and metrics from our run are in `reports/`. Outputs land in `ai4i_artifacts/` (MLflow runs, `model.joblib`, `clean_monitoring.html`, `changed_monitoring.html`, `demo_metrics.csv`).
+Pre-generated reports and metrics from our run are in `reports/`. Outputs land in `ai4i_artifacts/` (`mlflow.db` tracking + registry database, `mlartifacts/` model files, `clean_monitoring.html`, `changed_monitoring.html`, `demo_metrics.csv`).
 The API server started by the pipeline shuts down automatically when the script (or notebook kernel) exits.
+
+## Model Registry
+Each pipeline run registers the winning model as a new version of `ai4i-failure-classifier`, with its input schema and these tags: `semver`, `threshold`, `algorithm`, `features`, `config` and `validation_ap`.
+
+| Change vs. the previous registered version | Version bump | Example |
+|---|---|---|
+| Input features changed (breaks API callers) | MAJOR | 1.4.2 → 2.0.0 |
+| Different algorithm or hyperparameters | MINOR | 1.4.2 → 1.5.0 |
+| Same algorithm and hyperparameters, retrained | PATCH | 1.4.2 → 1.4.3 |
+
+**Promotion gate:** the new version gets the `@champion` alias only if its validation AP is at least the current champion's. The API serves whichever version holds `@champion` and reports it in `/health` and every `/predict` response (`model_version`, `semver`, `run_id`, `threshold`).
 
 ## Drift alert
 Each batch sent to the API gets an Evidently report with one drift test per column (8 columns: 6 inputs, the failure score and the prediction).
