@@ -1,7 +1,7 @@
 # Video demo script
 
 ## Demo #7: clean test (about 2 min)
-1. Show `/health` response (run_id, threshold) to prove the model is deployed.
+1. Show `/health` response (model version, semver, run_id, threshold) to prove the registered `@champion` model is deployed.
 2. Run the "Clean held-out test" cell: POST 2,000 rows to `/predict`.
 3. Show metrics table: AP 0.783, precision 0.884, recall 0.559.
 4. Open the Evidently report: note which columns (if any) are flagged in your run; this is the baseline for the comparison.
