@@ -8,7 +8,7 @@ import pytest
 
 import data
 from config import FEATURES, RAW_FILE, TARGET
-from conftest import FAILURE_FLAGS
+from synthetic import FAILURE_FLAGS
 
 
 def test_download_raw_reads_zip_and_fingerprints_csv(monkeypatch, raw):
