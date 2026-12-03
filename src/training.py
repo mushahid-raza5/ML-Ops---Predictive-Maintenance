@@ -106,5 +106,5 @@ def select_model(X_train, y_train, X_valid, y_valid, leaderboard_path):
         mlflow.log_artifact(str(leaderboard_path))
 
     return {"run_id": parent.info.run_id, "winner": winner, "model": model, "config": configs[winner],
-            "threshold": threshold, "validation_ap": val_ap, "best_baseline": best_baseline["algorithm"],
+            "threshold": threshold, "validation_ap": val_ap, "validation_recall": val_r, "best_baseline": best_baseline["algorithm"],
             "best_baseline_ap": float(best_baseline["validation_ap"]), "leaderboard": leaderboard}
