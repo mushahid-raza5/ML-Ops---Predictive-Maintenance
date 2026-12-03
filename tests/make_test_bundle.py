@@ -13,7 +13,7 @@ from sklearn.linear_model import LogisticRegression  # noqa: E402
 import data  # noqa: E402
 import export_model  # noqa: E402
 from config import TARGET  # noqa: E402
-from conftest import make_raw  # noqa: E402
+from synthetic import make_raw  # noqa: E402
 
 train = data.prepare(make_raw())
 X = data.encode_features(train)
