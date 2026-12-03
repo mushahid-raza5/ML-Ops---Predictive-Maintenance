@@ -1,28 +1,45 @@
 """FastAPI inference service for the AI4I predictive-maintenance model.
 
-The model is loaded from the MLflow Model Registry: whichever version of MODEL_NAME holds the
-MODEL_ALIAS alias (default "champion"). The alert threshold and semantic version are read from
-that version's tags, so promoting a new version in the registry changes what this API serves.
+Two ways to load the model:
+- Registry (default, used by the pipeline): whichever version of MODEL_NAME holds the MODEL_ALIAS
+  alias (default "champion"). The alert threshold and semantic version come from that version's tags,
+  so promoting a new version in the registry changes what this API serves.
+- Bundle (MODEL_DIR set, used by the Docker image): an MLflow model folder exported from the registry
+  by src/export_model.py, with the same serving info in serving.json. No tracking database needed.
 """
+import json
 import os
 from pathlib import Path
 from typing import Literal
 
 import mlflow
+import mlflow.sklearn
 import pandas as pd
 from fastapi import FastAPI
-from mlflow import MlflowClient
 from pydantic import BaseModel, ConfigDict, Field
 
 MODEL_NAME = os.environ.get("MODEL_NAME", "ai4i-failure-classifier")
 MODEL_ALIAS = os.environ.get("MODEL_ALIAS", "champion")
-mlflow.set_tracking_uri(os.environ.get(
-    "MLFLOW_TRACKING_URI", f"sqlite:///{Path(__file__).with_name('mlflow.db').as_posix()}"))
+MODEL_DIR = os.environ.get("MODEL_DIR")
 
-served = MlflowClient().get_model_version_by_alias(MODEL_NAME, MODEL_ALIAS)
-model = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}/{served.version}")
-threshold = float(served.tags["threshold"])
-semver = served.tags["semver"]
+
+def load_from_registry():
+    from mlflow import MlflowClient
+    mlflow.set_tracking_uri(os.environ.get(
+        "MLFLOW_TRACKING_URI", f"sqlite:///{Path(__file__).with_name('mlflow.db').as_posix()}"))
+    served = MlflowClient().get_model_version_by_alias(MODEL_NAME, MODEL_ALIAS)
+    info = {"model_name": MODEL_NAME, "model_version": served.version, "semver": served.tags["semver"],
+            "run_id": served.run_id, "threshold": float(served.tags["threshold"])}
+    return mlflow.sklearn.load_model(f"models:/{MODEL_NAME}/{served.version}"), info
+
+
+def load_from_bundle(model_dir):
+    info = json.loads((Path(model_dir) / "serving.json").read_text())
+    return mlflow.sklearn.load_model(model_dir), {**info, "threshold": float(info["threshold"])}
+
+
+model, info = load_from_bundle(MODEL_DIR) if MODEL_DIR else load_from_registry()
+threshold = info["threshold"]
 app = FastAPI(title="AI4I Predictive Maintenance")
 
 
@@ -41,8 +58,7 @@ class Batch(BaseModel):
 
 
 def model_info():
-    return {"model_name": MODEL_NAME, "model_version": served.version, "semver": semver,
-            "run_id": served.run_id, "threshold": threshold}
+    return dict(info)
 
 
 @app.get("/health")

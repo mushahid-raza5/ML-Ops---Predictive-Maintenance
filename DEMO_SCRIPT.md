@@ -21,3 +21,9 @@ The flow runs one `monitor-batch-<scenario>` task per fault. Show the console or
 3. **`high_tool_wear`**: worn tools dominate. Drift alert on `tool_wear_min`, but AP stays 0.802, so no performance alert. Takeaway: drift is a signal to investigate, not proof the model is broken.
 4. **`concept_drift`**: same inputs, but overstrain now fails at 90% of the old limits. No drift at all, yet the performance alert fires (recall 0.559 -> 0.396). Takeaway: data-drift monitoring alone misses concept drift; you need labels.
 5. Fixes to mention: validate units and ranges at the API, and add a temperature-gap feature that is immune to the Kelvin/Celsius offset.
+
+## Optional: the same model in Docker (about 1 min)
+1. `docker run --rm -d -p 8000:8000 --name ai4i-api ai4i-api`, then show Docker Desktop: the container is **healthy**.
+2. Open http://localhost:8000/docs and try `/predict` on one row, or show `curl http://localhost:8000/health` (same version, semver and threshold as the registry's `@champion`).
+3. `python src/check_api.py --url http://localhost:8000`: clean AP 0.783, Celsius 0.527, the same numbers as the pipeline, because the image packs the exact registry version.
+4. `docker stop ai4i-api`.

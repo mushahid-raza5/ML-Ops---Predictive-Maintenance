@@ -1,0 +1,5 @@
+# Only the Dockerfile's COPY sources are needed; keep the build context small.
+*
+!docker/requirements.txt
+!docker/model/
+!src/serve.py
