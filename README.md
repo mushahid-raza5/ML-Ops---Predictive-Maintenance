@@ -116,6 +116,24 @@ AutoML winner: LightGBM (validation AP 0.760 vs XGBoost 0.721, Random Forest 0.7
 
 Optional experiment (validation only): adding `temperature_gap = process - air` and `power = torque * angular speed` lifts validation AP to 0.819, and dropping absolute temperatures makes the model immune to the unit error.
 
+## Tests and CI
+```bash
+pip install -r requirements-dev.txt
+pytest                      # 43 tests, about 1 minute; no internet needed
+```
+The tests use synthetic AI4I-shaped data (same columns, two of the real failure rules) and a throwaway MLflow store per test, so they never touch `ai4i_artifacts/` or download the dataset. FLAML is replaced by a fixed model in the training tests; the real 60-second search runs only in the full pipeline.
+
+| Test file | What it checks |
+|---|---|
+| `tests/test_data.py` | Download + sha256, schema validation rejects missing columns / NaNs / unknown types / non-binary target / Celsius temperatures, no failure-flag leakage, 60/20/20 stratified and reproducible split |
+| `tests/test_training.py` | Threshold = highest recall at precision >= 0.80, no-skill AP = failure rate, nested MLflow runs, baseline gate rejects a no-skill model |
+| `tests/test_registry.py` | Semver rules (MAJOR / MINOR / PATCH), promotion gate keeps the better champion, numbering continues after a rejected version |
+| `tests/test_serve.py` | `/health` and `/predict` serve the `@champion` version with its threshold; invalid rows and empty batches get HTTP 422 |
+| `tests/test_monitoring.py` | Each fault scenario changes exactly what it claims, Evidently flags the Celsius temperatures and not an identical batch, performance alert tolerance, one full batch evaluation logged to MLflow |
+| `tests/test_flow.py` | The Prefect flow and its eight tasks are defined and named as expected |
+
+GitHub Actions (`.github/workflows/tests.yml`) runs the suite on Python 3.13 for every pull request and every push to `main`.
+
 ## Team contributions
 | Member | Part |
 |---|---|
