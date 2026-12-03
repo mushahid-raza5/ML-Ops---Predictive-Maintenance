@@ -31,13 +31,24 @@ print(pd.DataFrame({n: {"rows": len(p), "failures": p[TARGET].sum(), "rate": p[T
 # %% 2. Metric + FLAML AutoML + MLflow tracking
 # Metric: average precision (PR-AUC) because only 3.4% of rows are failures; the alert
 # threshold is the highest-recall cutoff on validation with precision >= 0.80.
-import joblib, mlflow, numpy as np
+import json, mlflow, numpy as np
 from flaml import AutoML
+from mlflow import MlflowClient
+from mlflow.exceptions import MlflowException
+from mlflow.models import infer_signature
 from sklearn.metrics import average_precision_score, precision_recall_curve
 
+# MLflow needs a database backend (SQLite here) for the Model Registry; the file store has none.
 ROOT = Path("ai4i_artifacts").resolve(); ROOT.mkdir(exist_ok=True)
-mlflow.set_tracking_uri((ROOT / "mlruns").as_uri())
-mlflow.set_experiment("AI4I predictive maintenance")
+TRACKING_URI = f"sqlite:///{(ROOT / 'mlflow.db').as_posix()}"
+EXPERIMENT = "AI4I predictive maintenance"
+MODEL_NAME = "ai4i-failure-classifier"   # registered model name
+SERVING_ALIAS = "champion"               # the API always serves the version holding this alias
+mlflow.set_tracking_uri(TRACKING_URI)
+if mlflow.get_experiment_by_name(EXPERIMENT) is None:   # keep artifacts inside ai4i_artifacts/
+    mlflow.create_experiment(EXPERIMENT, artifact_location=(ROOT / "mlartifacts").as_uri())
+mlflow.set_experiment(EXPERIMENT)
+client = MlflowClient()
 
 def encode_features(frame):
     out = frame[FEATURES].copy()
@@ -57,9 +68,38 @@ def choose_threshold(labels, scores, target_precision=0.80):
     b = max(ok, key=lambda i: (rc[i], p[i], th[i]))
     return float(th[b]), float(p[b]), float(rc[b])
 
+def current_champion():
+    """Registry version that currently holds the serving alias, or None on the first run."""
+    try:
+        return client.get_model_version_by_alias(MODEL_NAME, SERVING_ALIAS)
+    except MlflowException:
+        return None
+
+def latest_version():
+    """Most recently registered version (promoted or not), or None on the first run."""
+    versions = client.search_model_versions(f"name='{MODEL_NAME}'")
+    return max(versions, key=lambda v: int(v.version), default=None)
+
+def next_semver(previous, features, config):
+    """Semantic version for a new model, compared with the previous registered version.
+
+    MAJOR: input features changed (breaking change for API callers).
+    MINOR: different algorithm or hyperparameters.
+    PATCH: same algorithm and hyperparameters, retrained.
+    Numbering continues from the latest version, so a version rejected by the gate never gets reused.
+    """
+    if previous is None:
+        return "1.0.0"
+    major, minor, patch = map(int, previous.tags["semver"].split("."))
+    if previous.tags["features"] != features:
+        return f"{major + 1}.0.0"
+    if previous.tags["config"] != config:
+        return f"{major}.{minor + 1}.0"
+    return f"{major}.{minor}.{patch + 1}"
+
 with mlflow.start_run(run_name="FLAML model selection") as run:
     run_id = run.info.run_id
-    candidates, results = {}, []
+    candidates, configs, results = {}, {}, []
     for algo in ["lgbm", "xgboost", "rf"]:
         with mlflow.start_run(run_name=algo, nested=True) as trial:
             search = AutoML()
@@ -71,24 +111,48 @@ with mlflow.start_run(run_name="FLAML model selection") as run:
             score = average_precision_score(y_valid, cand.predict_proba(X_valid)[:, 1])
             mlflow.log_params({"algorithm": algo, **search.best_config})
             mlflow.log_metric("validation_ap", score)
-            candidates[algo] = cand
+            candidates[algo], configs[algo] = cand, search.best_config
             results.append({"algorithm": algo, "validation_ap": score, "mlflow_run_id": trial.info.run_id})
     leaderboard = pd.DataFrame(results).sort_values("validation_ap", ascending=False)
     winner = leaderboard.iloc[0]["algorithm"]; model = candidates[winner]
     valid_scores = model.predict_proba(X_valid)[:, 1]
     threshold, val_p, val_r = choose_threshold(y_valid, valid_scores)
+    val_ap = average_precision_score(y_valid, valid_scores)
     mlflow.log_params({"algorithm": winner, "seed": SEED, "selection_metric": "average_precision", "threshold": threshold})
-    mlflow.log_metrics({"validation_ap": average_precision_score(y_valid, valid_scores),
-                        "validation_precision": val_p, "validation_recall": val_r})
+    mlflow.log_metrics({"validation_ap": val_ap, "validation_precision": val_p, "validation_recall": val_r})
     leaderboard.to_csv(ROOT / "automl_leaderboard.csv", index=False)
     mlflow.log_artifact(str(ROOT / "automl_leaderboard.csv"))
-    joblib.dump({"model": model, "threshold": threshold, "run_id": run_id}, ROOT / "model.joblib")
-    mlflow.log_artifact(str(ROOT / "model.joblib"))
+
+    # Model Registry: log the winner as a new version of MODEL_NAME, with its input/output schema.
+    champion = current_champion()
+    feature_tag = ",".join(FEATURES)
+    config_tag = json.dumps({"algorithm": winner, **configs[winner]}, sort_keys=True)
+    semver = next_semver(latest_version(), feature_tag, config_tag)
+    info = mlflow.sklearn.log_model(model, artifact_path="model", registered_model_name=MODEL_NAME,
+                                    signature=infer_signature(X_train, model.predict(X_train)),
+                                    input_example=X_train.head(3))
+    version = info.registered_model_version
+    for key, value in {"semver": semver, "threshold": threshold, "algorithm": winner, "features": feature_tag,
+                       "config": config_tag, "validation_ap": val_ap}.items():
+        client.set_model_version_tag(MODEL_NAME, version, key, str(value))
+    client.update_model_version(MODEL_NAME, version, description=f"v{semver}: {winner}, validation AP {val_ap:.3f}")
+    mlflow.set_tag("model_semver", semver)
+
+    # Promotion gate: the new version becomes the champion only if it is at least as good on validation.
+    if champion is None or val_ap >= float(champion.tags["validation_ap"]):
+        client.set_registered_model_alias(MODEL_NAME, SERVING_ALIAS, version)
+        print(f"Registered {MODEL_NAME} v{version} (semver {semver}) and promoted it to @{SERVING_ALIAS}")
+    else:
+        print(f"Registered {MODEL_NAME} v{version} (semver {semver}); kept v{champion.version} as "
+              f"@{SERVING_ALIAS} (validation AP {val_ap:.3f} < {float(champion.tags['validation_ap']):.3f})")
+served = current_champion()   # the version the API will load
 print(leaderboard); print(f"Selected {winner} | run {run_id} | threshold {threshold:.3f}")
 
 # %% 3. Deploy: FastAPI service (src/serve.py) on a free local port
-import atexit, shutil, socket, subprocess, sys, time
+import atexit, os, shutil, socket, subprocess, sys, time
 shutil.copy("src/serve.py" if Path("src/serve.py").exists() else "serve.py", ROOT / "serve.py")
+# The API loads models:/MODEL_NAME@SERVING_ALIAS from the registry, not a pickle on disk.
+server_env = {**os.environ, "MLFLOW_TRACKING_URI": TRACKING_URI, "MODEL_NAME": MODEL_NAME, "MODEL_ALIAS": SERVING_ALIAS}
 if "server" in globals() and server.poll() is None:
     server.terminate(); server.wait(timeout=15)
 with socket.socket() as s:
@@ -96,7 +160,7 @@ with socket.socket() as s:
 API = f"http://127.0.0.1:{port}"
 with (ROOT / "server.log").open("w") as log:
     server = subprocess.Popen([sys.executable, "-m", "uvicorn", "serve:app", "--host", "127.0.0.1", "--port", str(port)],
-                              cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+                              cwd=ROOT, env=server_env, stdout=log, stderr=subprocess.STDOUT)
 
 def stop_server(proc=server):
     """Shut the API down when Python exits, so no orphan uvicorn keeps the port and files locked."""
@@ -113,7 +177,7 @@ for _ in range(80):
         raise RuntimeError((ROOT / "server.log").read_text())
     try:
         health = requests.get(f"{API}/health", timeout=1).json()
-        assert health["run_id"] == run_id
+        assert health["model_version"] == served.version, health
         break
     except requests.RequestException:
         time.sleep(0.25)
@@ -129,7 +193,7 @@ from sklearn.metrics import confusion_matrix, precision_score, recall_score
 def infer(frame):
     resp = requests.post(f"{API}/predict", json={"rows": frame[FEATURES].to_dict("records")}, timeout=45)
     resp.raise_for_status(); out = resp.json()
-    assert out["run_id"] == run_id and len(out["scores"]) == len(frame)
+    assert out["model_version"] == served.version and len(out["scores"]) == len(frame)
     return out
 
 def monitoring_frame(frame, preds):
@@ -158,7 +222,7 @@ def evaluate_batch(name, frame, labels, reference):
                "true_positives": int(tp), "false_positives": int(fp), "false_negatives": int(fn), "true_negatives": int(tn),
                "drifted_columns": len(drifted), "drift_alert": int(bool(drifted))}
     path = ROOT / f"{name}_monitoring.html"; report.save_html(str(path))
-    with mlflow.start_run(run_id=run_id):
+    with mlflow.start_run(run_id=served.run_id):   # monitoring results go on the served model's run
         mlflow.log_metrics({f"{name}_{k}": v for k, v in metrics.items()})
         mlflow.set_tag(f"{name}_drifted_columns", ", ".join(drifted) or "none")
         mlflow.log_artifact(str(path), artifact_path="monitoring")
