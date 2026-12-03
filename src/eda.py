@@ -1,21 +1,14 @@
-"""EDA figures for the slide deck (training split only)."""
-from io import BytesIO
-from pathlib import Path
-from zipfile import ZipFile
+"""EDA figures for the slide deck (training split only, same split as the pipeline)."""
 import matplotlib.pyplot as plt
-import pandas as pd
-import requests
-from sklearn.model_selection import train_test_split
 
-URL = "https://archive.ics.uci.edu/static/public/601/ai4i+2020+predictive+maintenance+dataset.zip"
-OUT = Path(__file__).resolve().parents[1] / "assets"
-raw = pd.read_csv(ZipFile(BytesIO(requests.get(URL, timeout=60).content)).open("ai4i2020.csv"))
-cols = {"Air temperature [K]": "air_temp_k", "Process temperature [K]": "process_temp_k",
-        "Rotational speed [rpm]": "speed_rpm", "Torque [Nm]": "torque_nm",
-        "Tool wear [min]": "tool_wear_min", "Type": "product_type", "Machine failure": "machine_failure"}
-data = raw.rename(columns=cols)[list(cols.values())]
-dev, test = train_test_split(data, test_size=0.2, random_state=42, stratify=data.machine_failure)
-train, _ = train_test_split(dev, test_size=0.25, random_state=42, stratify=dev.machine_failure)
+import data
+from config import REPO, SENSOR_COLUMNS
+
+OUT = REPO / "assets"
+raw, _ = data.download_raw()
+data.validate_raw(raw)
+train, _, _ = data.split(data.prepare(raw))
+cols = {**SENSOR_COLUMNS, "Type": "product_type", "Machine failure": "machine_failure"}
 C0, C1 = "#3d7488", "#ce6753"
 plt.rcParams.update({"font.size": 12, "axes.spines.top": False, "axes.spines.right": False})
 

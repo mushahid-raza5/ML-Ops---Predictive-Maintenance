@@ -8,6 +8,8 @@ Dataset: UCI AI4I 2020 (10,000 machine runs, 3.39% failures). Predict `machine_f
 ## Pipeline
 | Step | Tool |
 |---|---|
+| Orchestration: one task per stage, retries on download, optional cron schedule | Prefect |
+| Ingest (records the data's sha256) + schema validation (columns, types, sensor ranges) | pandas |
 | Split 60/20/20 stratified (seed 42) | scikit-learn |
 | Metric: average precision (PR-AUC); alert threshold = best recall at precision >= 0.80 on validation | scikit-learn |
 | AutoML over LightGBM / XGBoost / Random Forest | FLAML |
@@ -32,18 +34,43 @@ Every candidate is scored on the **validation** set only; the test set stays loc
 
 **Baseline gate:** the pipeline refuses to register a model whose validation AP does not beat the best baseline. Here LightGBM beats logistic regression by +0.354 AP.
 The non-linear models win because failures follow interaction rules, such as a small air/process temperature gap at low speed, or high torque combined with high tool wear. A linear model can't represent those.
-All five runs are logged as nested MLflow runs (`kind` = `baseline` or `automl`) and written to `automl_leaderboard.csv`.
+All five runs are logged as nested MLflow runs (`kind` = `baseline` or `automl`) and written to `automl_leaderboard.csv`. FLAML's own per-trial MLflow logging is turned off, so each pipeline run creates exactly 6 MLflow runs.
 
 ## Run
 Open `ai4i_final_project.ipynb` in Colab (CPU), or locally with Python 3.13:
 ```bash
 pip install -r requirements.txt
-python src/pipeline.py      # trains, serves, evaluates clean + changed test (~3 min on CPU)
+python src/flow.py          # the Prefect flow: train, register, serve, evaluate clean + changed test (~2-3 min)
 python src/eda.py           # EDA figures in assets/
 mlflow ui --backend-store-uri sqlite:///ai4i_artifacts/mlflow.db   # runs + registry at http://127.0.0.1:5000
 ```
+`python src/pipeline.py` still works; it runs the same flow.
+
+### Prefect dashboard and schedule
+Without a Prefect server, `python src/flow.py` starts a temporary one for the run. To keep run history and see the flow graph:
+```bash
+prefect server start                                     # terminal 1, dashboard at http://127.0.0.1:4200
+export PREFECT_API_URL=http://127.0.0.1:4200/api         # terminal 2 (PowerShell: $env:PREFECT_API_URL="...")
+python src/flow.py                                       # one run, visible in the dashboard
+python src/flow.py --cron "0 6 * * 1"                    # or: serve it as a weekly retrain (Mondays 06:00)
+```
+While the scheduled process runs, you can also trigger a run from the dashboard (Deployments -> `scheduled-retrain` -> Run) or with `prefect deployment run 'ai4i-training-pipeline/scheduled-retrain'`.
+
+### Flow and code layout
+`ingest` (2 retries) -> `validate-schema` -> `split` -> `train-and-select` -> `register-model` -> `deploy-api` -> `build-reference` -> `monitor-batch` (clean) -> `monitor-batch` (changed)
+
+| Module | Stage |
+|---|---|
+| `src/config.py` | Settings: schema, paths, MLflow names |
+| `src/data.py` | Ingest, schema validation, split, feature encoding |
+| `src/training.py` | Baselines + FLAML AutoML, alert threshold, baseline gate |
+| `src/registry.py` | MLflow tracking, Model Registry, semantic versioning, promotion gate |
+| `src/deployment.py` | Start/stop the FastAPI service |
+| `src/serve.py` | The FastAPI app (`/health`, `/predict`) |
+| `src/monitoring.py` | Production validation, Evidently drift report + alert, simulated faults |
+| `src/flow.py` | The Prefect flow wiring the stages together |
 Pre-generated reports and metrics from our run are in `reports/`. Outputs land in `ai4i_artifacts/` (`mlflow.db` tracking + registry database, `mlartifacts/` model files, `clean_monitoring.html`, `changed_monitoring.html`, `demo_metrics.csv`).
-The API server started by the pipeline shuts down automatically when the script (or notebook kernel) exits.
+The flow stops the API server when monitoring finishes. The notebook keeps it running for the demo cells and stops it when the kernel shuts down.
 
 ## Model Registry
 Each pipeline run registers the winning model as a new version of `ai4i-failure-classifier`, with its input schema and these tags: `semver`, `threshold`, `algorithm`, `features`, `config` and `validation_ap`.
