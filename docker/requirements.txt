@@ -1,0 +1,5 @@
+# Serving-only dependencies for the Docker image (the model's own pinned libraries come from
+# docker/model/requirements.txt, written by MLflow at training time).
+mlflow-skinny==2.22.5   # loads the MLflow model; no tracking server, UI or database
+fastapi>=0.115,<1
+uvicorn>=0.30

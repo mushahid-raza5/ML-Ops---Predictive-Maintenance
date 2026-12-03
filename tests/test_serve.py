@@ -1,7 +1,8 @@
 """The FastAPI service (src/serve.py), called in-process through FastAPI's TestClient.
 
 serve.py loads the @champion model when it is imported, so the fixture first registers a model
-in a throwaway registry, then imports serve pointing at it. No server process or Docker needed.
+in a throwaway registry, then imports serve pointing at it. Every test runs twice: loading from the
+registry (the pipeline) and from an exported bundle (the Docker image). No server or Docker needed.
 """
 import importlib
 import sys
@@ -11,17 +12,29 @@ import pytest
 from fastapi.testclient import TestClient
 
 import data
+import export_model
 import registry
 from config import FEATURES
 from conftest import make_selection
 
 
 @pytest.fixture(scope="module")
-def api(module_mlflow, splits):
-    served = registry.register_and_promote(module_mlflow, make_selection(splits, threshold=0.3),
-                                           data.encode_features(splits[0]))
+def champion(module_mlflow, splits):
+    return registry.register_and_promote(module_mlflow, make_selection(splits, threshold=0.3),
+                                         data.encode_features(splits[0]))
+
+
+@pytest.fixture(scope="module", params=["registry", "bundle"])
+def api(request, module_mlflow, champion, tmp_path_factory):
+    served = champion
     with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("MLFLOW_TRACKING_URI", mlflow.get_tracking_uri())
+        if request.param == "registry":
+            mp.setenv("MLFLOW_TRACKING_URI", mlflow.get_tracking_uri())
+            mp.delenv("MODEL_DIR", raising=False)
+        else:
+            bundle = tmp_path_factory.mktemp("bundle") / "model"
+            export_model.export_champion(module_mlflow, bundle)
+            mp.setenv("MODEL_DIR", str(bundle))
         sys.modules.pop("serve", None)
         serve = importlib.import_module("serve")
         yield TestClient(serve.app), served, serve

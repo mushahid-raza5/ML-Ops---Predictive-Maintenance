@@ -14,7 +14,7 @@ Dataset: UCI AI4I 2020 (10,000 machine runs, 3.39% failures). Predict `machine_f
 | Metric: average precision (PR-AUC); alert threshold = best recall at precision >= 0.80 on validation | scikit-learn |
 | AutoML over LightGBM / XGBoost / Random Forest | FLAML |
 | Experiment tracking + Model Registry (semantic versions, `@champion` alias) | MLflow (SQLite backend) |
-| Deployment (`/health`, `/predict`), loads `models:/ai4i-failure-classifier@champion` | FastAPI + uvicorn |
+| Deployment (`/health`, `/predict`), loads `models:/ai4i-failure-classifier@champion` | FastAPI + uvicorn, Docker image |
 | Monitoring: drift alert (inputs + scores) and performance alert, 5 production scenarios | Evidently |
 
 ## Metric and baselines
@@ -67,6 +67,8 @@ While the scheduled process runs, you can also trigger a run from the dashboard 
 | `src/registry.py` | MLflow tracking, Model Registry, semantic versioning, promotion gate |
 | `src/deployment.py` | Start/stop the FastAPI service |
 | `src/serve.py` | The FastAPI app (`/health`, `/predict`) |
+| `src/export_model.py` | Export the champion to `docker/model/` for the Docker image |
+| `src/check_api.py` | Send the test set + faults to any running API (e.g. the container) |
 | `src/monitoring.py` | Production validation, drift + performance alerts, the 5 scenarios |
 | `src/flow.py` | The Prefect flow wiring the stages together |
 
@@ -83,6 +85,23 @@ Each pipeline run registers the winning model as a new version of `ai4i-failure-
 | Same algorithm and hyperparameters, retrained | PATCH | 1.4.2 → 1.4.3 |
 
 **Promotion gate:** the new version gets the `@champion` alias only if its validation AP is at least the current champion's. The API serves whichever version holds `@champion` and reports it in `/health` and every `/predict` response (`model_version`, `semver`, `run_id`, `threshold`).
+
+## Docker
+The API also ships as a container image with the `@champion` model inside it:
+```bash
+python src/export_model.py                         # champion from the registry -> docker/model/ (run the pipeline first)
+docker build -t ai4i-api .                         # python:3.13-slim + serving libraries, ~820 MB
+docker run --rm -d -p 8000:8000 --name ai4i-api ai4i-api
+curl http://localhost:8000/health                  # or open http://localhost:8000/docs
+python src/check_api.py --url http://localhost:8000   # clean + 4 faults through the container
+docker stop ai4i-api
+```
+- **Model inside the image, not mounted.** `export_model.py` copies the champion's MLflow model folder (`model.pkl`, `MLmodel`, `requirements.txt` with the exact training versions) plus `serving.json` (version, semver, run id, threshold). The registry's paths are Windows/host file paths a Linux container can't open, and a self-contained image is what a production deploy would ship.
+- **Serving only.** The image installs the model's pinned libraries plus FastAPI, uvicorn and `mlflow-skinny` (MLflow's loader without the server, UI and database). FLAML, Prefect and Evidently stay out.
+- **Same results.** `check_api.py` against the container gives the same numbers as the pipeline: clean AP 0.783, recall 0.559; Celsius AP 0.527.
+- Runs as a non-root user and has a Docker `HEALTHCHECK` on `/health`.
+
+The pipeline itself still starts the API with uvicorn (no Docker needed); `serve.py` loads from the registry by default, or from a bundle when `MODEL_DIR` is set.
 
 ## Monitoring and alerts
 Each production batch goes through the deployed API and gets two checks. Everything is logged to the served model's MLflow run (`<scenario>_*` metrics, a `<scenario>_drifted_columns` tag and the HTML report).
@@ -119,7 +138,7 @@ Optional experiment (validation only): adding `temperature_gap = process - air` 
 ## Tests and CI
 ```bash
 pip install -r requirements-dev.txt
-pytest                      # 43 tests, about 1 minute; no internet needed
+pytest                      # 50 tests, about 1 minute; no internet needed
 ```
 The tests use synthetic AI4I-shaped data (same columns, two of the real failure rules) and a throwaway MLflow store per test, so they never touch `ai4i_artifacts/` or download the dataset. FLAML is replaced by a fixed model in the training tests; the real 60-second search runs only in the full pipeline.
 
@@ -128,11 +147,11 @@ The tests use synthetic AI4I-shaped data (same columns, two of the real failure 
 | `tests/test_data.py` | Download + sha256, schema validation rejects missing columns / NaNs / unknown types / non-binary target / Celsius temperatures, no failure-flag leakage, 60/20/20 stratified and reproducible split |
 | `tests/test_training.py` | Threshold = highest recall at precision >= 0.80, no-skill AP = failure rate, nested MLflow runs, baseline gate rejects a no-skill model |
 | `tests/test_registry.py` | Semver rules (MAJOR / MINOR / PATCH), promotion gate keeps the better champion, numbering continues after a rejected version |
-| `tests/test_serve.py` | `/health` and `/predict` serve the `@champion` version with its threshold; invalid rows and empty batches get HTTP 422 |
+| `tests/test_serve.py` | `/health` and `/predict` serve the `@champion` version with its threshold; invalid rows and empty batches get HTTP 422. Each test runs twice: model from the registry and from an exported bundle (the Docker path) |
 | `tests/test_monitoring.py` | Each fault scenario changes exactly what it claims, Evidently flags the Celsius temperatures and not an identical batch, performance alert tolerance, one full batch evaluation logged to MLflow |
 | `tests/test_flow.py` | The Prefect flow and its eight tasks are defined and named as expected |
 
-GitHub Actions (`.github/workflows/tests.yml`) runs the suite on Python 3.13 for every pull request and every push to `main`.
+GitHub Actions (`.github/workflows/tests.yml`) runs two jobs for every pull request and every push to `main`: `pytest` (the suite on Python 3.13) and `docker` (builds the image with a small synthetic model from `tests/make_test_bundle.py`, starts the container, and checks `/health`, `/predict` and a 422 on an empty batch).
 
 ## Team contributions
 | Member | Part |
