@@ -69,7 +69,8 @@ def register_and_promote(client, selection, X_example):
         mlflow.set_tag("model_semver", semver)
     version = info.registered_model_version
     tags = {"semver": semver, "threshold": selection["threshold"], "algorithm": selection["winner"],
-            "features": feature_tag, "config": config_tag, "validation_ap": val_ap}
+            "features": feature_tag, "config": config_tag, "validation_ap": val_ap,
+            "validation_recall": selection["validation_recall"]}
     for key, value in tags.items():
         client.set_model_version_tag(MODEL_NAME, version, key, str(value))
     client.update_model_version(MODEL_NAME, version,
