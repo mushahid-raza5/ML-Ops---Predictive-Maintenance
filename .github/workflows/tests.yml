@@ -26,3 +26,37 @@ jobs:
 
       - name: Run tests
         run: pytest --durations=5
+
+  docker:
+    # Builds the API image and checks the container answers /health and /predict.
+    # CI has no trained model, so it packs a small synthetic one in the same bundle format.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Make a test model bundle
+        run: |
+          pip install "mlflow-skinny==2.22.5" scikit-learn "pandas>=2.2,<3" requests
+          python tests/make_test_bundle.py
+
+      - name: Build image
+        run: docker build -t ai4i-api .
+
+      - name: Run container and call the API
+        run: |
+          docker run -d -p 8000:8000 --name ai4i-api ai4i-api
+          for i in $(seq 1 60); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' ai4i-api)" = healthy ] && break
+            sleep 1
+          done
+          docker logs ai4i-api
+          curl -sf localhost:8000/health
+          curl -sf localhost:8000/predict -H 'Content-Type: application/json' -d '{"rows": [{"product_type": "L",
+            "air_temp_k": 300.1, "process_temp_k": 310.2, "speed_rpm": 1300, "torque_nm": 65, "tool_wear_min": 220}]}'
+          code=$(curl -s -o /dev/null -w '%{http_code}' localhost:8000/predict -H 'Content-Type: application/json' -d '{"rows": []}')
+          [ "$code" = 422 ] || { echo "expected 422 for an empty batch, got $code"; exit 1; }
