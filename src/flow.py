@@ -1,7 +1,7 @@
 """Prefect flow: the automated AI4I pipeline, one task per MLOps stage.
 
 ingest -> validate-schema -> split -> train-and-select -> register-model -> deploy-api
-       -> build-reference -> monitor-batch (clean) -> monitor-batch (changed)
+       -> build-reference -> monitor-batch x5 (clean + 4 simulated faults, see monitoring.SCENARIOS)
 
 Run once:             python src/flow.py
 Run on a schedule:    python src/flow.py --cron "0 6 * * 1"   (needs a Prefect server; see README)
@@ -83,9 +83,9 @@ def build_reference(api_url, train, n_rows, served):
     return monitoring.monitoring_frame(rows, monitoring.infer(api_url, rows, served.version))
 
 
-@stage(name="monitor-batch")
+@stage(name="monitor-batch", task_run_name="monitor-batch-{name}")
 def monitor_batch(name, api_url, frame, labels, reference, served):
-    """Score one production batch through the API and check it for drift (alerts on any drifted column)."""
+    """Score one production batch through the API; check it for data drift and performance loss."""
     return monitoring.evaluate_batch(name, api_url, frame, labels, reference, served)
 
 
@@ -102,18 +102,24 @@ def training_pipeline(keep_api_running: bool = False):
     proc, api_url = deploy_api(served)
     try:
         reference = build_reference(api_url, train, len(test), served)
-        batches = {"Clean test": ("clean", test),
-                   "Changed test": ("changed", monitoring.celsius_fault(test))}
-        results = {label: monitor_batch(name, api_url, frame, test[TARGET], reference, served)
-                   for label, (name, frame) in batches.items()}
+        results, drift_scores = {}, {}
+        for name, make_batch in monitoring.SCENARIOS.items():
+            frame, labels = make_batch(test)
+            results[name], drift_scores[name] = monitor_batch(name, api_url, frame, labels, reference, served)
     finally:
         if not keep_api_running:
             deployment.stop_api(proc)
     comparison = pd.DataFrame(results.values(), index=list(results))
     comparison.to_csv(ARTIFACTS / "demo_metrics.csv")
-    print(comparison.round(4).to_string())
+    drift_table = pd.DataFrame(drift_scores).T   # scenario x column drift score
+    drift_table.to_csv(ARTIFACTS / "drift_scores.csv")
+    with mlflow.start_run(run_id=served.run_id):
+        mlflow.log_artifact(str(ARTIFACTS / "demo_metrics.csv"), artifact_path="monitoring")
+        mlflow.log_artifact(str(ARTIFACTS / "drift_scores.csv"), artifact_path="monitoring")
+    print(comparison[["average_precision", "recall", "failure_rate", "predicted_failure_rate",
+                      "drifted_columns", "drift_alert", "performance_alert"]].round(3).to_string())
     return {"model_version": served.version, "semver": served.tags["semver"], "run_id": served.run_id,
-            "leaderboard": selection["leaderboard"], "comparison": comparison,
+            "leaderboard": selection["leaderboard"], "comparison": comparison, "drift_scores": drift_table,
             "api_url": api_url if keep_api_running else None}
 
 

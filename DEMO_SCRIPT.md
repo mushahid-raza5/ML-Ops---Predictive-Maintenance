@@ -12,10 +12,12 @@
 4. Open the Evidently report: note which columns (if any) are flagged in your run; this is the baseline for the comparison.
 5. Show the MLflow run with `clean_*` metrics and the monitoring HTML artifact.
 
-## Demo #9: changed test (about 2 min)
-1. Show the change: air and process temperature minus 273.15 (means 300.0 -> 26.85, 310.0 -> 36.85).
-2. The flow's `monitor-batch (changed)` task sends the changed rows to the same endpoint and prints `ALERT [changed]: drift detected in 2 column(s)`. Cell 5 shows one machine flipping from failure (Kelvin) to no failure (Celsius).
-3. Show metrics: AP 0.783 -> 0.527, recall 0.559 -> 0.324, predicted failure rate 2.15% -> 1.20%.
-4. Open the Evidently report: `air_temp_k` and `process_temp_k` flagged as drifted (25% of columns); other columns not.
-5. Takeaway: the monitor catches the fault before labels arrive; the model silently misses failures.
-6. Mention the fix: temperature-gap feature makes the model invariant to the offset.
+## Demo #9: four simulated faults (about 3 min)
+The flow runs one `monitor-batch-<scenario>` task per fault. Show the console or Prefect logs, then `demo_metrics.csv`.
+1. **`celsius_units`**: air and process temperature minus 273.15 (means 300.0 -> 26.85, 310.0 -> 36.85).
+   `ALERT [celsius_units]: drift detected in 2 column(s)` plus a performance alert: AP 0.783 -> 0.527, recall 0.559 -> 0.324.
+   Open `celsius_units_monitoring.html`: only `air_temp_k` and `process_temp_k` are flagged. Notebook cell 5 shows one machine flipping from failure (Kelvin) to no failure (Celsius).
+2. **`swapped_columns`**: speed and torque swapped. 4 columns drift, and the model flags 100% of machines as failing (AP 0.118).
+3. **`high_tool_wear`**: worn tools dominate. Drift alert on `tool_wear_min`, but AP stays 0.802, so no performance alert. Takeaway: drift is a signal to investigate, not proof the model is broken.
+4. **`concept_drift`**: same inputs, but overstrain now fails at 90% of the old limits. No drift at all, yet the performance alert fires (recall 0.559 -> 0.396). Takeaway: data-drift monitoring alone misses concept drift; you need labels.
+5. Fixes to mention: validate units and ranges at the API, and add a temperature-gap feature that is immune to the Kelvin/Celsius offset.

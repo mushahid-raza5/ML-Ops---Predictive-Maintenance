@@ -15,7 +15,7 @@ Dataset: UCI AI4I 2020 (10,000 machine runs, 3.39% failures). Predict `machine_f
 | AutoML over LightGBM / XGBoost / Random Forest | FLAML |
 | Experiment tracking + Model Registry (semantic versions, `@champion` alias) | MLflow (SQLite backend) |
 | Deployment (`/health`, `/predict`), loads `models:/ai4i-failure-classifier@champion` | FastAPI + uvicorn |
-| Monitoring (data drift on inputs and scores) + drift alert | Evidently |
+| Monitoring: drift alert (inputs + scores) and performance alert, 5 production scenarios | Evidently |
 
 ## Metric and baselines
 Only 3.4% of runs fail, so accuracy is meaningless: always predicting "no failure" scores 96.6%.
@@ -40,7 +40,7 @@ All five runs are logged as nested MLflow runs (`kind` = `baseline` or `automl`)
 Open `ai4i_final_project.ipynb` in Colab (CPU), or locally with Python 3.13:
 ```bash
 pip install -r requirements.txt
-python src/flow.py          # the Prefect flow: train, register, serve, evaluate clean + changed test (~2-3 min)
+python src/flow.py          # the Prefect flow: train, register, serve, evaluate clean + 4 fault scenarios (~2-3 min)
 python src/eda.py           # EDA figures in assets/
 mlflow ui --backend-store-uri sqlite:///ai4i_artifacts/mlflow.db   # runs + registry at http://127.0.0.1:5000
 ```
@@ -57,7 +57,7 @@ python src/flow.py --cron "0 6 * * 1"                    # or: serve it as a wee
 While the scheduled process runs, you can also trigger a run from the dashboard (Deployments -> `scheduled-retrain` -> Run) or with `prefect deployment run 'ai4i-training-pipeline/scheduled-retrain'`.
 
 ### Flow and code layout
-`ingest` (2 retries) -> `validate-schema` -> `split` -> `train-and-select` -> `register-model` -> `deploy-api` -> `build-reference` -> `monitor-batch` (clean) -> `monitor-batch` (changed)
+`ingest` (2 retries) -> `validate-schema` -> `split` -> `train-and-select` -> `register-model` -> `deploy-api` -> `build-reference` -> `monitor-batch` x5 (clean + 4 simulated faults)
 
 | Module | Stage |
 |---|---|
@@ -67,13 +67,14 @@ While the scheduled process runs, you can also trigger a run from the dashboard 
 | `src/registry.py` | MLflow tracking, Model Registry, semantic versioning, promotion gate |
 | `src/deployment.py` | Start/stop the FastAPI service |
 | `src/serve.py` | The FastAPI app (`/health`, `/predict`) |
-| `src/monitoring.py` | Production validation, Evidently drift report + alert, simulated faults |
+| `src/monitoring.py` | Production validation, drift + performance alerts, the 5 scenarios |
 | `src/flow.py` | The Prefect flow wiring the stages together |
-Pre-generated reports and metrics from our run are in `reports/`. Outputs land in `ai4i_artifacts/` (`mlflow.db` tracking + registry database, `mlartifacts/` model files, `clean_monitoring.html`, `changed_monitoring.html`, `demo_metrics.csv`).
+
+Pre-generated reports and metrics from our run are in `reports/`. Outputs land in `ai4i_artifacts/` (`mlflow.db` tracking + registry database, `mlartifacts/` model files, one `<scenario>_monitoring.html` drift report per scenario, `demo_metrics.csv`, `drift_scores.csv`).
 The flow stops the API server when monitoring finishes. The notebook keeps it running for the demo cells and stops it when the kernel shuts down.
 
 ## Model Registry
-Each pipeline run registers the winning model as a new version of `ai4i-failure-classifier`, with its input schema and these tags: `semver`, `threshold`, `algorithm`, `features`, `config` and `validation_ap`.
+Each pipeline run registers the winning model as a new version of `ai4i-failure-classifier`, with its input schema and these tags: `semver`, `threshold`, `algorithm`, `features`, `config`, `validation_ap` and `validation_recall`.
 
 | Change vs. the previous registered version | Version bump | Example |
 |---|---|---|
@@ -83,19 +84,35 @@ Each pipeline run registers the winning model as a new version of `ai4i-failure-
 
 **Promotion gate:** the new version gets the `@champion` alias only if its validation AP is at least the current champion's. The API serves whichever version holds `@champion` and reports it in `/health` and every `/predict` response (`model_version`, `semver`, `run_id`, `threshold`).
 
-## Drift alert
-Each batch sent to the API gets an Evidently report with one drift test per column (8 columns: 6 inputs, the failure score and the prediction).
-**Alert rule: raise an alert if any column drifts.** The pipeline prints `ALERT [<batch>]: drift detected in ... column(s)`, and logs `<batch>_drift_alert` (0/1), `<batch>_drifted_columns` (count) and a tag listing the drifted columns to the MLflow run.
-We don't rely on Evidently's dataset-level verdict, because it needs at least 50% of columns to drift and would miss a fault in a single sensor.
+## Monitoring and alerts
+Each production batch goes through the deployed API and gets two checks. Everything is logged to the served model's MLflow run (`<scenario>_*` metrics, a `<scenario>_drifted_columns` tag and the HTML report).
 
-## Results (held-out test, 2,000 rows)
-| | AP | Precision | Recall | Predicted failure rate | Drifted columns | Alert |
-|---|---|---|---|---|---|---|
-| Clean test | 0.783 | 0.884 | 0.559 | 2.15% | 0 of 8 | no |
-| Changed test (air + process temperature shifted by -273.15) | 0.527 | 0.917 | 0.324 | 1.20% | 2 of 8 | **yes** |
+| Alert | Needs labels? | Rule |
+|---|---|---|
+| **Drift alert** | No, fires as soon as the batch is scored | Any of the 8 monitored columns (6 inputs, failure score, prediction) fails its Evidently drift test against a training reference |
+| **Performance alert** | Yes, runs once ground truth arrives | AP or recall falls more than 0.10 below the served model's validation results (AP 0.760, recall 0.529). 0.10 is ~1.5 standard errors of recall with ~68 failures per batch |
+
+We don't use Evidently's dataset-level verdict, because it needs at least 50% of columns to drift and would miss a fault in one or two sensors.
+
+## Drift simulation results (held-out test, 2,000 rows per batch)
+`src/monitoring.py` builds each batch from the locked test set (`SCENARIOS`):
+
+| Scenario | What changes | AP | Recall | Predicted failure rate | Drifted columns | Drift alert | Performance alert |
+|---|---|---|---|---|---|---|---|
+| `clean` | Nothing | 0.783 | 0.559 | 2.2% | none | – | – |
+| `celsius_units` | Air and process temperature sent in °C instead of K | 0.527 | 0.324 | 1.2% | `air_temp_k`, `process_temp_k` | **yes** | **yes** |
+| `swapped_columns` | Speed and torque fields swapped upstream | 0.118 | 1.000 | 100% | `speed_rpm`, `torque_nm`, `failure_score`, `predicted_failure` | **yes** | **yes** |
+| `high_tool_wear` | Real test rows re-sampled toward worn tools (labels stay true) | 0.802 | 0.490 | 2.8% | `tool_wear_min`, `failure_score` | **yes** | – |
+| `concept_drift` | Same inputs; overstrain now fails at 90% of the old wear × torque limits (+28 failures) | 0.754 | 0.396 | 2.2% | none | – | **yes** |
+
+What each scenario shows:
+- **Unit and schema errors (`celsius_units`, `swapped_columns`)** trip both alerts. The model never crashes; it just gives wrong answers. With swapped columns it flags every machine as failing, which would send technicians to all 2,000 machines.
+- **Drift is not always damage (`high_tool_wear`).** The inputs shift a lot, but the model still works (AP 0.802), because worn tools are inside its training range. The drift alert says "look at this", not "retrain now".
+- **Concept drift is invisible to data-drift monitoring (`concept_drift`).** The inputs are identical to the clean batch, so no column drifts. Only the label-based performance alert catches it: recall falls from 0.559 to 0.396, because the model misses the new, earlier overstrain failures.
+
+`demo_metrics.csv` has the full metrics per scenario and `drift_scores.csv` the drift score per column. Evidently's overall dataset-drift verdict stays "not detected" for the Celsius batch (2 of 8 columns = 25%, below its 50% rule), which is why the alert uses per-column tests.
 
 AutoML winner: LightGBM (validation AP 0.760 vs XGBoost 0.721, Random Forest 0.700; best baseline 0.405).
-Evidently flags drift in exactly the two changed columns (`air_temp_k`, `process_temp_k`), so the alert fires. Evidently's overall dataset-drift verdict stays "not detected" because 25% is below its 50% rule, which is why the alert uses per-column tests.
 
 Optional experiment (validation only): adding `temperature_gap = process - air` and `power = torque * angular speed` lifts validation AP to 0.819, and dropping absolute temperatures makes the model immune to the unit error.
 
@@ -105,6 +122,6 @@ Optional experiment (validation only): adding `temperature_gap = process - air` 
 | _Name 1_ | Dataset, EDA, train/val/test split |
 | _Name 2_ | Metric, FLAML AutoML, MLflow tracking |
 | _Name 3_ | FastAPI deployment, test inference |
-| _Name 4_ | Evidently monitoring, changed-data experiment, slides, video demo |
+| _Name 4_ | Evidently monitoring, drift scenarios, slides, video demo |
 
 (Edit names to match your group.)
