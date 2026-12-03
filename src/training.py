@@ -88,14 +88,15 @@ def select_model(X_train, y_train, X_valid, y_valid, leaderboard_path):
         best_baseline = leaderboard[leaderboard["kind"] == "baseline"].iloc[0]
         model = candidates[winner]
         valid_scores = model.predict_proba(X_valid)[:, 1]
-        threshold, val_p, val_r = choose_threshold(y_valid, valid_scores)
         val_ap = average_precision_score(y_valid, valid_scores)
 
         # Baseline gate: never register a model that does not beat the best simple baseline.
+        # Checked before choosing the threshold: a weak model may not reach the target precision at all.
         if val_ap <= best_baseline["validation_ap"]:
             raise RuntimeError(f"AutoML winner {winner} (validation AP {val_ap:.3f}) does not beat baseline "
                                f"{best_baseline['algorithm']} (AP {best_baseline['validation_ap']:.3f}); "
                                "not registering it.")
+        threshold, val_p, val_r = choose_threshold(y_valid, valid_scores)
         mlflow.log_params({"algorithm": winner, "seed": SEED, "selection_metric": "average_precision",
                            "threshold": threshold})
         mlflow.log_metrics({"validation_ap": val_ap, "validation_precision": val_p, "validation_recall": val_r,

@@ -3,3 +3,4 @@ ai4i_artifacts/
 .DS_Store
 # MLflow's SQLite backend creates an empty ./mlruns in the working directory; our artifacts live in ai4i_artifacts/
 mlruns/
+.pytest_cache/
