@@ -68,6 +68,26 @@ def choose_threshold(labels, scores, target_precision=0.80):
     b = max(ok, key=lambda i: (rc[i], p[i], th[i]))
     return float(th[b]), float(p[b]), float(rc[b])
 
+def recall_at_precision(labels, scores, target_precision=0.80):
+    """Recall at the best threshold with precision >= target; 0.0 if no threshold reaches it."""
+    try:
+        return choose_threshold(labels, scores, target_precision)[2]
+    except RuntimeError:
+        return 0.0
+
+# Baselines: the bar AutoML has to clear. Scored on validation only; the test set stays locked.
+from sklearn.dummy import DummyClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+BASELINES = {
+    # Same score for every row (the training failure rate): its AP equals the failure rate, ~0.034.
+    "no_skill": DummyClassifier(strategy="prior"),
+    # Simple, interpretable linear model on standardized features.
+    "logistic_regression": make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000)),
+}
+
 def current_champion():
     """Registry version that currently holds the serving alias, or None on the first run."""
     try:
@@ -100,6 +120,15 @@ def next_semver(previous, features, config):
 with mlflow.start_run(run_name="FLAML model selection") as run:
     run_id = run.info.run_id
     candidates, configs, results = {}, {}, []
+    for name, baseline in BASELINES.items():
+        with mlflow.start_run(run_name=f"baseline: {name}", nested=True) as trial:
+            baseline.fit(X_train, y_train)
+            scores = baseline.predict_proba(X_valid)[:, 1]
+            score, r80 = average_precision_score(y_valid, scores), recall_at_precision(y_valid, scores)
+            mlflow.log_params({"algorithm": name, "kind": "baseline"})
+            mlflow.log_metrics({"validation_ap": score, "validation_recall_at_p80": r80})
+            results.append({"algorithm": name, "kind": "baseline", "validation_ap": score,
+                            "validation_recall_at_p80": r80, "mlflow_run_id": trial.info.run_id})
     for algo in ["lgbm", "xgboost", "rf"]:
         with mlflow.start_run(run_name=algo, nested=True) as trial:
             search = AutoML()
@@ -108,16 +137,27 @@ with mlflow.start_run(run_name="FLAML model selection") as run:
                        estimator_list=[algo], time_budget=20, max_iter=12, n_jobs=2,
                        seed=SEED, retrain_full=False, verbose=0)
             cand = search.model.estimator
-            score = average_precision_score(y_valid, cand.predict_proba(X_valid)[:, 1])
-            mlflow.log_params({"algorithm": algo, **search.best_config})
-            mlflow.log_metric("validation_ap", score)
+            scores = cand.predict_proba(X_valid)[:, 1]
+            score, r80 = average_precision_score(y_valid, scores), recall_at_precision(y_valid, scores)
+            mlflow.log_params({"algorithm": algo, "kind": "automl", **search.best_config})
+            mlflow.log_metrics({"validation_ap": score, "validation_recall_at_p80": r80})
             candidates[algo], configs[algo] = cand, search.best_config
-            results.append({"algorithm": algo, "validation_ap": score, "mlflow_run_id": trial.info.run_id})
-    leaderboard = pd.DataFrame(results).sort_values("validation_ap", ascending=False)
-    winner = leaderboard.iloc[0]["algorithm"]; model = candidates[winner]
+            results.append({"algorithm": algo, "kind": "automl", "validation_ap": score,
+                            "validation_recall_at_p80": r80, "mlflow_run_id": trial.info.run_id})
+    leaderboard = pd.DataFrame(results).sort_values("validation_ap", ascending=False, ignore_index=True)
+    winner = leaderboard[leaderboard["kind"] == "automl"].iloc[0]["algorithm"]; model = candidates[winner]
+    best_baseline = leaderboard[leaderboard["kind"] == "baseline"].iloc[0]
     valid_scores = model.predict_proba(X_valid)[:, 1]
     threshold, val_p, val_r = choose_threshold(y_valid, valid_scores)
     val_ap = average_precision_score(y_valid, valid_scores)
+
+    # Baseline gate: never register a model that does not beat the best simple baseline.
+    if val_ap <= best_baseline["validation_ap"]:
+        raise RuntimeError(f"AutoML winner {winner} (validation AP {val_ap:.3f}) does not beat baseline "
+                           f"{best_baseline['algorithm']} (AP {best_baseline['validation_ap']:.3f}); not registering it.")
+    mlflow.log_metrics({"best_baseline_ap": best_baseline["validation_ap"],
+                        "ap_lift_over_baseline": val_ap - best_baseline["validation_ap"]})
+    mlflow.set_tag("best_baseline", best_baseline["algorithm"])
     mlflow.log_params({"algorithm": winner, "seed": SEED, "selection_metric": "average_precision", "threshold": threshold})
     mlflow.log_metrics({"validation_ap": val_ap, "validation_precision": val_p, "validation_recall": val_r})
     leaderboard.to_csv(ROOT / "automl_leaderboard.csv", index=False)
@@ -146,7 +186,9 @@ with mlflow.start_run(run_name="FLAML model selection") as run:
         print(f"Registered {MODEL_NAME} v{version} (semver {semver}); kept v{champion.version} as "
               f"@{SERVING_ALIAS} (validation AP {val_ap:.3f} < {float(champion.tags['validation_ap']):.3f})")
 served = current_champion()   # the version the API will load
-print(leaderboard); print(f"Selected {winner} | run {run_id} | threshold {threshold:.3f}")
+print(leaderboard.drop(columns="mlflow_run_id").round(4).to_string())
+print(f"Selected {winner} | run {run_id} | threshold {threshold:.3f} | validation AP {val_ap:.3f} vs best baseline "
+      f"{best_baseline['algorithm']} {best_baseline['validation_ap']:.3f} (+{val_ap - best_baseline['validation_ap']:.3f})")
 
 # %% 3. Deploy: FastAPI service (src/serve.py) on a free local port
 import atexit, os, shutil, socket, subprocess, sys, time

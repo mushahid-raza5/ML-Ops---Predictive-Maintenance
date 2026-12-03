@@ -15,6 +15,25 @@ Dataset: UCI AI4I 2020 (10,000 machine runs, 3.39% failures). Predict `machine_f
 | Deployment (`/health`, `/predict`), loads `models:/ai4i-failure-classifier@champion` | FastAPI + uvicorn |
 | Monitoring (data drift on inputs and scores) + drift alert | Evidently |
 
+## Metric and baselines
+Only 3.4% of runs fail, so accuracy is meaningless: always predicting "no failure" scores 96.6%.
+- **Primary metric: average precision (PR-AUC).** It measures how well the model ranks the rare failures above normal runs, across all thresholds.
+- **Operating point: the best recall at precision >= 0.80**, chosen on validation. At least 4 in 5 alerts must be real failures, so technicians aren't sent out on false alarms.
+
+Every candidate is scored on the **validation** set only; the test set stays locked until the deployed model is evaluated. AutoML has to beat two simple baselines:
+
+| Model | Kind | Validation AP | Recall at precision >= 0.80 |
+|---|---|---|---|
+| No-skill (same score for every row) | baseline | 0.034 | 0.00 |
+| Logistic regression (standardized features) | baseline | 0.405 | 0.16 |
+| Random Forest | AutoML | 0.700 | 0.54 |
+| XGBoost | AutoML | 0.721 | 0.57 |
+| **LightGBM (selected)** | AutoML | **0.760** | 0.53 |
+
+**Baseline gate:** the pipeline refuses to register a model whose validation AP does not beat the best baseline. Here LightGBM beats logistic regression by +0.354 AP.
+The non-linear models win because failures follow interaction rules, such as a small air/process temperature gap at low speed, or high torque combined with high tool wear. A linear model can't represent those.
+All five runs are logged as nested MLflow runs (`kind` = `baseline` or `automl`) and written to `automl_leaderboard.csv`.
+
 ## Run
 Open `ai4i_final_project.ipynb` in Colab (CPU), or locally with Python 3.13:
 ```bash
@@ -48,7 +67,7 @@ We don't rely on Evidently's dataset-level verdict, because it needs at least 50
 | Clean test | 0.783 | 0.884 | 0.559 | 2.15% | 0 of 8 | no |
 | Changed test (air + process temperature shifted by -273.15) | 0.527 | 0.917 | 0.324 | 1.20% | 2 of 8 | **yes** |
 
-AutoML winner: LightGBM (validation AP 0.760 vs XGBoost 0.721, Random Forest 0.700).
+AutoML winner: LightGBM (validation AP 0.760 vs XGBoost 0.721, Random Forest 0.700; best baseline 0.405).
 Evidently flags drift in exactly the two changed columns (`air_temp_k`, `process_temp_k`), so the alert fires. Evidently's overall dataset-drift verdict stays "not detected" because 25% is below its 50% rule, which is why the alert uses per-column tests.
 
 Optional experiment (validation only): adding `temperature_gap = process - air` and `power = torque * angular speed` lifts validation AP to 0.819, and dropping absolute temperatures makes the model immune to the unit error.
